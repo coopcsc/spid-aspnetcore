@@ -120,9 +120,9 @@ namespace SPID.AspNetCore.Authentication.Models
         /// </value>
         public ushort AttributeConsumingServiceIndex { get; set; }
 
-        private static List<IdentityProvider> cachedIdentityProviders = new List<IdentityProvider>();
-        static readonly SemaphoreSlim cachedIdentityProvidersSemaphore = new SemaphoreSlim(1, 1);
-        private static DateTime cachedIdentityProvidersLastCheck = DateTime.MinValue;
+        // Shared by all the options of the application when registered through AddSpid; options created by hand use their own cache
+        internal IdPRegistryCache RegistryCache { get; set; }
+        private IdPRegistryCache _localRegistryCache;
 
         /// <summary>
         /// Gets the identity providers.
@@ -130,34 +130,27 @@ namespace SPID.AspNetCore.Authentication.Models
         /// <value>
         /// The identity providers.
         /// </value>
-        public async Task<IEnumerable<IdentityProvider>> GetIdentityProviders(IHttpClientFactory httpClientFactory)
+        public async Task<IEnumerable<IdentityProvider>> GetIdentityProviders(IHttpClientFactory httpClientFactory, CancellationToken cancellationToken = default)
         {
-            List<IdentityProvider> result = _identityProviders;
+            // Work on a copy: the registry providers must not be added to the options list itself
+            List<IdentityProvider> result = new(_identityProviders);
+            List<IdentityProvider> registryProviders;
             if (CacheIdpMetadata)
             {
-                await cachedIdentityProvidersSemaphore.WaitAsync();
-                try
-                {
-                    if (cachedIdentityProvidersLastCheck < DateTime.UtcNow.AddMinutes(-IdpMetadataCacheDurationInMinutes))
-                    {
-                        var client = httpClientFactory.CreateClient(nameof(SpidOptions));
-                        cachedIdentityProviders = await FetchIdentityProvidersFromRegistry(client);
-                        cachedIdentityProvidersLastCheck = DateTime.UtcNow;
-                    }
-                    result.AddRange(RandomIdentityProvidersOrder
-                            ? cachedIdentityProviders.OrderBy(x => Guid.NewGuid()).ToList()
-                            : cachedIdentityProviders.ToList());
-                }
-                finally
-                {
-                    cachedIdentityProvidersSemaphore.Release();
-                }
+                var cache = RegistryCache
+                    ?? _localRegistryCache
+                    ?? Interlocked.CompareExchange(ref _localRegistryCache, new IdPRegistryCache(), null)
+                    ?? _localRegistryCache;
+                registryProviders = await cache.GetAsync(CreateRegistrySource(httpClientFactory), cancellationToken);
             }
             else
             {
-                var client = httpClientFactory.CreateClient(nameof(SpidOptions));
-                result.AddRange(await FetchIdentityProvidersFromRegistry(client));
+                registryProviders = ParseRegistry(await DownloadRegistryAsync(httpClientFactory, cancellationToken));
             }
+
+            result.AddRange(RandomIdentityProvidersOrder
+                ? registryProviders.OrderBy(x => Guid.NewGuid()).ToList()
+                : registryProviders.ToList());
 
             if (!IsLocalValidatorEnabled)
                 result = result.Where(c => c.ProviderType != ProviderType.DevelopmentProvider).ToList();
@@ -167,32 +160,42 @@ namespace SPID.AspNetCore.Authentication.Models
             return result;
         }
 
-        private async Task<List<IdentityProvider>> FetchIdentityProvidersFromRegistry(HttpClient client)
+        internal RegistrySource CreateRegistrySource(IHttpClientFactory httpClientFactory)
+            => new(
+                IdPRegistryURL,
+                TimeSpan.FromMinutes(IdpMetadataCacheDurationInMinutes),
+                IdpMetadataCacheFilePath,
+                token => DownloadRegistryAsync(httpClientFactory, token),
+                ParseRegistry);
+
+        private Task<string> DownloadRegistryAsync(IHttpClientFactory httpClientFactory, CancellationToken cancellationToken)
+            => httpClientFactory.CreateClient(nameof(SpidOptions)).GetStringAsync(IdPRegistryURL, cancellationToken);
+
+        internal static List<IdentityProvider> ParseRegistry(string json)
         {
-            var json = await client.GetStringAsync(IdPRegistryURL);
-            if (!string.IsNullOrWhiteSpace(json))
+            var registryItems = string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<List<IdPRegistryName>>(json);
+            if (registryItems == null)
             {
-                var registryItems = JsonSerializer.Deserialize<List<IdPRegistryName>>(json);
-                return registryItems
-                    .Select(s => new IdentityProvider()
-                    {
-                        EntityId = s.entity_id,
-                        OrganizationName = s.organization_name,
-                        OrganizationDisplayName = s.organization_display_name,
-                        OrganizationLogoUrl = s.logo_uri,
-                        DateTimeFormat = SamlDefaultSettings.DateTimeFormat,
-                        NowDelta = SamlDefaultSettings.NowDelta,
-                        Name = s.code,
-                        ProviderType = ProviderType.IdentityProvider,
-                        SingleSignOnServiceUrlPost = s.single_sign_on_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingPOST)?.Location,
-                        SingleSignOutServiceUrlPost = s.single_logout_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingPOST)?.Location,
-                        SingleSignOnServiceUrlRedirect = s.single_sign_on_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingRedirect)?.Location,
-                        SingleSignOutServiceUrlRedirect = s.single_logout_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingRedirect)?.Location,
-                        X509SigningCertificates = s.signing_certificate_x509
-                    })
-                    .ToList();
+                return [];
             }
-            return [];
+            return registryItems
+                .Select(s => new IdentityProvider()
+                {
+                    EntityId = s.entity_id,
+                    OrganizationName = s.organization_name,
+                    OrganizationDisplayName = s.organization_display_name,
+                    OrganizationLogoUrl = s.logo_uri,
+                    DateTimeFormat = SamlDefaultSettings.DateTimeFormat,
+                    NowDelta = SamlDefaultSettings.NowDelta,
+                    Name = s.code,
+                    ProviderType = ProviderType.IdentityProvider,
+                    SingleSignOnServiceUrlPost = s.single_sign_on_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingPOST)?.Location,
+                    SingleSignOutServiceUrlPost = s.single_logout_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingPOST)?.Location,
+                    SingleSignOnServiceUrlRedirect = s.single_sign_on_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingRedirect)?.Location,
+                    SingleSignOutServiceUrlRedirect = s.single_logout_service.FirstOrDefault(ss => ss.Binding == SamlConst.ProtocolBindingRedirect)?.Location,
+                    X509SigningCertificates = s.signing_certificate_x509
+                })
+                .ToList();
         }
 
         /// <summary>
@@ -242,6 +245,36 @@ namespace SPID.AspNetCore.Authentication.Models
         /// The idp metadata cache duration in minutes. Defaults to 1440 (24h)
         /// </value>
         public int IdpMetadataCacheDurationInMinutes { get; set; } = 1440;
+
+        /// <summary>
+        /// Gets or sets the path of an optional file used as an offline copy of the identity providers registry.
+        /// </summary>
+        /// <value>
+        /// The path of the file, or <c>null</c> (the default) to not use any file.
+        /// </value>
+        /// <remarks>
+        /// The file is written every time the registry is downloaded. It is read at the first use after a restart, so that no download is
+        /// needed before answering; the background refresh then checks it against the registry, whose list always prevails.
+        /// The file is encrypted and authenticated with ASP.NET Core Data Protection, so it can be read only if the Data Protection keys
+        /// are persisted and shared by all the instances that use the same file; otherwise it is ignored, and the registry is downloaded.
+        /// Without Data Protection the file is not written.
+        /// It is not used when <see cref="CacheIdpMetadata"/> is <c>false</c>.
+        /// </remarks>
+        public string IdpMetadataCacheFilePath { get; set; }
+
+        /// <summary>
+        /// Gets or sets the tolerance, in seconds, applied when validating that the Assertion Conditions NotBefore
+        /// is not in the future, to absorb small clock differences between the identity provider and the service provider.
+        /// </summary>
+        /// <value>
+        /// The tolerance in seconds. Defaults to 10. Use 0 to disable the tolerance.
+        /// </value>
+        public int ClockSkewToleranceInSeconds { get; set; } = 10;
+
+        /// <summary>
+        /// Gets or sets the options for the validation of the XML signatures (accepted algorithms and structure checks).
+        /// </summary>
+        public SignatureValidationOptions SignatureValidation { get; set; } = new SignatureValidationOptions();
 
         /// <summary>
         /// Gets or sets the type of the principal name claim.
@@ -325,6 +358,9 @@ namespace SPID.AspNetCore.Authentication.Models
             Certificate = conf.Certificate;
             CacheIdpMetadata = conf.CacheIdpMetadata;
             IdpMetadataCacheDurationInMinutes = conf.IdpMetadataCacheDurationInMinutes;
+            IdpMetadataCacheFilePath = !string.IsNullOrWhiteSpace(conf.IdpMetadataCacheFilePath) ? conf.IdpMetadataCacheFilePath : IdpMetadataCacheFilePath;
+            ClockSkewToleranceInSeconds = conf.ClockSkewToleranceInSeconds;
+            SignatureValidation = conf.SignatureValidation ?? new SignatureValidationOptions();
             RandomIdentityProvidersOrder = conf.RandomIdentityProvidersOrder;
             IdPRegistryURL = !string.IsNullOrWhiteSpace(conf.IdPRegistryURL) ? conf.IdPRegistryURL : IdPRegistryURL;
             DefaultLanguage = !string.IsNullOrWhiteSpace(conf.DefaultLanguage) ? conf.DefaultLanguage : DefaultLanguage;

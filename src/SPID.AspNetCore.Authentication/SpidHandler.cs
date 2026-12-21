@@ -36,31 +36,10 @@ namespace SPID.AspNetCore.Authentication
         public SpidHandler(IOptionsMonitor<SpidOptions> options,
             ILoggerFactory logger,
             UrlEncoder encoder,
-            ISystemClock clock,
             IHttpClientFactory httpClientFactory,
-            ILogHandler logHandler,
-            IIdpNameRetriever nameRetriever) : base(options, logger, encoder, clock)
-        {
-            _httpClientFactory = httpClientFactory;
-            _logHandler = logHandler;
-            _nameRetriever = nameRetriever;
-        }
-#endif
-
-#if NET8_0_OR_GREATER
-        public SpidHandler(IOptionsMonitor<SpidOptions> options,
-            ILoggerFactory logger,
-            UrlEncoder encoder,
-            IHttpClientFactory httpClientFactory,
-            ILogHandler logHandler,
-            IIdpNameRetriever nameRetriever) : base(options, logger, encoder) {
-                _httpClientFactory = httpClientFactory;
-                _logHandler = logHandler;
-                _nameRetriever = nameRetriever;
-             }
-#endif
-
-
+            ILogHandler logHandler)
+        : RemoteAuthenticationHandler<SpidOptions>(options, logger, encoder), IAuthenticationSignOutHandler
+    {
         EventsHandler _eventsHandler;
         RequestHandler _requestGenerator;
 
@@ -125,9 +104,9 @@ namespace SPID.AspNetCore.Authentication
             string authenticationRequestId = Guid.NewGuid().ToString();
 
             // Select the Identity Provider
-            var idpName = await _nameRetriever.GetIdpName();
-            this.Logger.LogInformation($"ipdName : {idpName}");
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory)).FirstOrDefault(x => x.Name == idpName);
+            var idpName = Request.Query["idpName"];
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
                 Scheme,
@@ -177,6 +156,12 @@ namespace SPID.AspNetCore.Authentication
             {
                 (string id, message, string serializedResponse) = await ExtractInfoFromAuthenticationResponse();
 
+                if (message == null)
+                {
+                    // nothing to authenticate: the state of the request is not needed (and may not exist)
+                    return await ValidateAuthenticationResponse(null, null, properties, null, null);
+                }
+
                 properties.Load(Request, Options.StateDataFormat);
 
                 var idpName = properties.GetIdentityProviderName();
@@ -215,6 +200,11 @@ namespace SPID.AspNetCore.Authentication
             catch (Exception exception)
             {
                 Logger.ExceptionProcessingMessage(exception);
+                if (exception is SpidException spidException)
+                {
+                    // the message shown to the user is generic: the reason is meant for the logs
+                    Logger.LogWarning("SPID response rejected: {ErrorCode} - {Reason}", spidException.ErrorCode, spidException.Reason);
+                }
 
                 var authenticationFailedResult = await _eventsHandler.HandleAuthenticationFailed(Context, Scheme, Options, message, exception);
                 return authenticationFailedResult.Result ?? HandleRequestResult.Fail(exception, properties);
@@ -240,7 +230,7 @@ namespace SPID.AspNetCore.Authentication
             var subjectNameId = properties.GetSubjectNameId();
             var sessionIndex = properties.GetSessionIndex();
 
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory)).FirstOrDefault(i => i.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(i => i.Name == idpName);
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
                 Scheme,
@@ -283,7 +273,10 @@ namespace SPID.AspNetCore.Authentication
 
             var logoutRequest = requestProperties.GetLogoutRequest();
 
-            var validSignOut = ValidateSignOutResponse(message, logoutRequest, serializedResponse);
+            var idpName = requestProperties.GetIdentityProviderName();
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+
+            var validSignOut = ValidateSignOutResponse(message, logoutRequest, serializedResponse, idp);
             if (!validSignOut)
                 return false;
 
@@ -326,9 +319,9 @@ namespace SPID.AspNetCore.Authentication
                 return HandleRequestResult.Fail("Unsolicited logins are not allowed.");
             }
 
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
-            response.ValidateAuthnResponse(request, idp, serializedResponse);
+            response.ValidateAuthnResponse(request, idp, serializedResponse, TimeSpan.FromSeconds(Options.ClockSkewToleranceInSeconds), Options.SignatureValidation);
             return null;
         }
 
@@ -516,17 +509,33 @@ namespace SPID.AspNetCore.Authentication
             return (null, null);
         }
 
-        private static string DecompressString(string value)
+        /// <summary>
+        /// Maximum size (in bytes) of a SAML message received with the redirect binding, once decompressed. The messages are
+        /// inflated before any validation, so the size is limited to protect from decompression bombs.
+        /// </summary>
+        internal const int MaxDecompressedMessageSize = 1024 * 1024;
+
+        internal static string DecompressString(string value)
         {
             using MemoryStream output = new MemoryStream(Convert.FromBase64String(value));
             using DeflateStream stream = new DeflateStream(output, CompressionMode.Decompress);
-            using StreamReader reader = new StreamReader(stream, Encoding.UTF8);
-            return reader.ReadToEnd();
+            using MemoryStream result = new MemoryStream();
+            var buffer = new byte[16 * 1024];
+            int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (result.Length + read > MaxDecompressedMessageSize)
+                {
+                    throw new InvalidDataException($"The SAML message exceeds the maximum size of {MaxDecompressedMessageSize} bytes once decompressed.");
+                }
+                result.Write(buffer, 0, read);
+            }
+            return Encoding.UTF8.GetString(result.GetBuffer(), 0, (int)result.Length);
         }
 
-        private bool ValidateSignOutResponse(LogoutResponseType response, LogoutRequestType request, string serializedResponse)
+        private bool ValidateSignOutResponse(LogoutResponseType response, LogoutRequestType request, string serializedResponse, IdentityProvider identityProvider)
         {
-            var valid = response.Status.StatusCode.Value == SamlConst.Success && SamlHandler.ValidateLogoutResponse(response, request, serializedResponse);
+            var valid = response.Status.StatusCode.Value == SamlConst.Success && SamlHandler.ValidateLogoutResponse(response, request, serializedResponse, identityProvider, Options.SignatureValidation);
             if (valid)
             {
                 return true;
@@ -765,7 +774,13 @@ namespace SPID.AspNetCore.Authentication
             => properties.Items["LogoutRequest"] = SamlHandler.SerializeMessage(request);
 
         public static LogoutRequestType GetLogoutRequest(this AuthenticationProperties properties)
-            => SamlHandler.DeserializeMessage<LogoutRequestType>(properties.Items["LogoutRequest"]);
+            => SamlHandler.DeserializeMessage<LogoutRequestType>(GetRequiredItem(properties, "LogoutRequest"));
+
+        private static string GetRequiredItem(AuthenticationProperties properties, string key)
+        {
+            BusinessValidation.ValidationCondition(() => !properties.Items.TryGetValue(key, out var value) || string.IsNullOrEmpty(value), new SpidException(ErrorLocalization.GenericMessage, ErrorLocalization.SpidPropertiesNotFound, SpidErrorCode.SpidPropertiesNotFound));
+            return properties.Items[key];
+        }
 
         public static void SetSubjectNameId(this AuthenticationProperties properties, string subjectNameId)
             => properties.Items["subjectNameId"] = subjectNameId;
@@ -790,7 +805,9 @@ namespace SPID.AspNetCore.Authentication
                 new CookieOptions()
                 {
                     SameSite = SameSiteMode.None,
-                    Secure = true
+                    Secure = true,
+                    // the cookie is only read by the server, when the IdP posts the response back: scripts must not see it
+                    HttpOnly = true
                 });
 
         public static void Load(this AuthenticationProperties properties, HttpRequest request, ISecureDataFormat<AuthenticationProperties> encryptor)
