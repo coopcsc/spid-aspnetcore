@@ -13,7 +13,7 @@ namespace SPID.AspNetCore.Authentication.Models
     /// Keeps the lists of the identity providers up to date in the background, so that the requests read them from memory and
     /// do not wait for the registry. At startup it also checks the offline file, if any, against the registry.
     /// </summary>
-    internal sealed class IdPRegistryRefreshService(
+    public sealed class IdPRegistryRefreshService(
         IdPRegistryCache cache,
         IAuthenticationSchemeProvider schemes,
         IOptionsMonitor<SpidOptions> options,
