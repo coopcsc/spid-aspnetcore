@@ -21,7 +21,7 @@ namespace SPID.AspNetCore.Authentication.Models
     /// <param name="FilePath">Optional path of the offline file.</param>
     /// <param name="Download">Downloads the registry content.</param>
     /// <param name="Parse">Converts the registry content into providers.</param>
-    internal sealed record RegistrySource(
+    public sealed record RegistrySource(
         string Url,
         TimeSpan Duration,
         string FilePath,
@@ -39,7 +39,7 @@ namespace SPID.AspNetCore.Authentication.Models
     /// <para>The optional offline file is protected with ASP.NET Core Data Protection. It is read at the first use, so that no download is
     /// needed before answering, and it is checked against the registry by the first download.</para>
     /// </remarks>
-    internal sealed class IdPRegistryCache
+    public sealed class IdPRegistryCache
     {
         /// <summary>Minimum time between two download attempts after a failure.</summary>
         internal static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(1);

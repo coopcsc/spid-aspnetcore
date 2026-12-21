@@ -32,14 +32,18 @@ namespace SPID.AspNetCore.Authentication
         private readonly ILogHandler _logHandler;
         private readonly IIdpNameRetriever _nameRetriever;
 
-#if NET7_0 || NET6_0
         public SpidHandler(IOptionsMonitor<SpidOptions> options,
             ILoggerFactory logger,
             UrlEncoder encoder,
             IHttpClientFactory httpClientFactory,
-            ILogHandler logHandler)
-        : RemoteAuthenticationHandler<SpidOptions>(options, logger, encoder), IAuthenticationSignOutHandler
-    {
+            ILogHandler logHandler,
+            IIdpNameRetriever nameRetriever) : base(options, logger, encoder)
+        {
+            _httpClientFactory = httpClientFactory;
+            _logHandler = logHandler;
+            _nameRetriever = nameRetriever;
+        }
+
         EventsHandler _eventsHandler;
         RequestHandler _requestGenerator;
 
@@ -105,7 +109,7 @@ namespace SPID.AspNetCore.Authentication
 
             // Select the Identity Provider
             var idpName = Request.Query["idpName"];
-            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
@@ -230,7 +234,7 @@ namespace SPID.AspNetCore.Authentication
             var subjectNameId = properties.GetSubjectNameId();
             var sessionIndex = properties.GetSessionIndex();
 
-            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(i => i.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(i => i.Name == idpName);
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
                 Scheme,
@@ -274,7 +278,7 @@ namespace SPID.AspNetCore.Authentication
             var logoutRequest = requestProperties.GetLogoutRequest();
 
             var idpName = requestProperties.GetIdentityProviderName();
-            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
             var validSignOut = ValidateSignOutResponse(message, logoutRequest, serializedResponse, idp);
             if (!validSignOut)
@@ -319,7 +323,7 @@ namespace SPID.AspNetCore.Authentication
                 return HandleRequestResult.Fail("Unsolicited logins are not allowed.");
             }
 
-            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
             response.ValidateAuthnResponse(request, idp, serializedResponse, TimeSpan.FromSeconds(Options.ClockSkewToleranceInSeconds), Options.SignatureValidation);
             return null;

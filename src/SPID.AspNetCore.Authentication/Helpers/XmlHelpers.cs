@@ -98,7 +98,6 @@ namespace SPID.AspNetCore.Authentication.Helpers
 
                 if (identityProvider is not null)
                 {
-                #if NET8_0 || NET7_0 || NET6_0
                     return identityProvider.X509SigningCertificates
                         .Any(certificate => VerifyAllSignatures(signedDocument, signatureNodes, options, X509Helpers.LoadCertificate(Convert.FromBase64String(certificate))));
                 }
