@@ -10,7 +10,6 @@ using SPID.AspNetCore.Authentication.Helpers;
 using SPID.AspNetCore.Authentication.Models;
 using SPID.AspNetCore.Authentication.Resources;
 using SPID.AspNetCore.Authentication.Saml;
-using SPID.AspNetCore.Authentication.Services;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -26,24 +25,13 @@ using System.Web;
 
 namespace SPID.AspNetCore.Authentication
 {
-    public class SpidHandler : RemoteAuthenticationHandler<SpidOptions>, IAuthenticationSignOutHandler
-    {
-        private readonly IHttpClientFactory _httpClientFactory;
-        private readonly ILogHandler _logHandler;
-        private readonly IIdpNameRetriever _nameRetriever;
-
-        public SpidHandler(IOptionsMonitor<SpidOptions> options,
+    public class SpidHandler(IOptionsMonitor<SpidOptions> options,
             ILoggerFactory logger,
             UrlEncoder encoder,
             IHttpClientFactory httpClientFactory,
-            ILogHandler logHandler,
-            IIdpNameRetriever nameRetriever) : base(options, logger, encoder)
-        {
-            _httpClientFactory = httpClientFactory;
-            _logHandler = logHandler;
-            _nameRetriever = nameRetriever;
-        }
-
+            ILogHandler logHandler)
+        : RemoteAuthenticationHandler<SpidOptions>(options, logger, encoder), IAuthenticationSignOutHandler
+    {
         EventsHandler _eventsHandler;
         RequestHandler _requestGenerator;
 
@@ -80,7 +68,7 @@ namespace SPID.AspNetCore.Authentication
         {
             this.Logger.LogInformation("START HandleRequestAsync");
             _eventsHandler = new EventsHandler(Events);
-            _requestGenerator = new RequestHandler(Response, Logger, _logHandler);
+            _requestGenerator = new RequestHandler(Response, Logger, logHandler);
 
             // RemoteSignOutPath and CallbackPath may be the same, fall through if the message doesn't match.
             if (Options.RemoteSignOutPath.HasValue && Options.RemoteSignOutPath == Request.Path)
@@ -109,7 +97,7 @@ namespace SPID.AspNetCore.Authentication
 
             // Select the Identity Provider
             var idpName = Request.Query["idpName"];
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
@@ -234,7 +222,7 @@ namespace SPID.AspNetCore.Authentication
             var subjectNameId = properties.GetSubjectNameId();
             var sessionIndex = properties.GetSessionIndex();
 
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(i => i.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(i => i.Name == idpName);
 
             var securityTokenCreatingContext = await _eventsHandler.HandleSecurityTokenCreatingContext(Context,
                 Scheme,
@@ -278,7 +266,7 @@ namespace SPID.AspNetCore.Authentication
             var logoutRequest = requestProperties.GetLogoutRequest();
 
             var idpName = requestProperties.GetIdentityProviderName();
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
             var validSignOut = ValidateSignOutResponse(message, logoutRequest, serializedResponse, idp);
             if (!validSignOut)
@@ -323,7 +311,7 @@ namespace SPID.AspNetCore.Authentication
                 return HandleRequestResult.Fail("Unsolicited logins are not allowed.");
             }
 
-            var idp = (await Options.GetIdentityProviders(_httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
+            var idp = (await Options.GetIdentityProviders(httpClientFactory, Context.RequestAborted)).FirstOrDefault(x => x.Name == idpName);
 
             response.ValidateAuthnResponse(request, idp, serializedResponse, TimeSpan.FromSeconds(Options.ClockSkewToleranceInSeconds), Options.SignatureValidation);
             return null;
@@ -422,7 +410,7 @@ namespace SPID.AspNetCore.Authentication
 
                 var serializedResponse = Encoding.UTF8.GetString(Convert.FromBase64String(form["SAMLResponse"].FirstOrDefault()));
 
-                await _logHandler.LogPostResponse(new PostResponse()
+                await logHandler.LogPostResponse(new PostResponse()
                 {
                     SignedMessage = serializedResponse,
                     SAMLResponse = form["SAMLResponse"].FirstOrDefault(),
@@ -445,7 +433,7 @@ namespace SPID.AspNetCore.Authentication
             {
                 var serializedResponse = DecompressString(Request.Query["SAMLResponse"].FirstOrDefault());
 
-                await _logHandler.LogRedirectResponse(new RedirectResponse()
+                await logHandler.LogRedirectResponse(new RedirectResponse()
                 {
                     SignedMessage = serializedResponse,
                     SAMLResponse = Request.Query["SAMLResponse"].FirstOrDefault(),
@@ -475,7 +463,7 @@ namespace SPID.AspNetCore.Authentication
 
                 var serializedResponse = Encoding.UTF8.GetString(Convert.FromBase64String(form["SAMLResponse"][0]));
 
-                await _logHandler.LogPostResponse(new PostResponse()
+                await logHandler.LogPostResponse(new PostResponse()
                 {
                     SignedMessage = serializedResponse,
                     SAMLResponse = form["SAMLResponse"].FirstOrDefault(),
@@ -496,7 +484,7 @@ namespace SPID.AspNetCore.Authentication
             {
                 var serializedResponse = DecompressString(Request.Query["SAMLResponse"].FirstOrDefault());
 
-                await _logHandler.LogRedirectResponse(new RedirectResponse()
+                await logHandler.LogRedirectResponse(new RedirectResponse()
                 {
                     SignedMessage = serializedResponse,
                     SAMLResponse = Request.Query["SAMLResponse"].FirstOrDefault(),
